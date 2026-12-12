@@ -1,4 +1,4 @@
-from src.dal.catalog import Product, ProductRepository
+from src.catalog_contracts import Product, ProductRepository
 
 
 def products_in_category(repository: ProductRepository, category_id: int) -> list[Product]:

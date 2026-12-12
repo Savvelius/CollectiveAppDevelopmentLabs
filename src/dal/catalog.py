@@ -1,43 +1,15 @@
 import asyncio
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Generic, Protocol, TypeVar
+from typing import Generic, TypeVar
+
+from src.catalog_contracts import Category, Product, ProductRepository, Repository, T
 
 
-@dataclass(frozen=True)
-class Category:
-    category_name: str
-    id: int | None = None
-
-
-@dataclass(frozen=True)
-class Product:
-    item_name: str
-    category_id: int
-    id: int | None = None
-
-
-class Entity(Protocol):
-    @property
-    def id(self) -> int | None: ...
-
-
-T = TypeVar("T", bound=Entity)
-
-
-class Repository(Protocol[T]):
-    def get_by_id(self, entity_id: int) -> T | None: ...
-    def get_all(self) -> list[T]: ...
-    def add(self, entity: T) -> T: ...
-    def update(self, entity: T) -> bool: ...
-    def delete(self, entity_id: int) -> bool: ...
-
-
-class ProductRepository(Repository[Product], Protocol):
-    def find_by_category(self, category_id: int) -> list[Product]: ...
+Result = TypeVar("Result")
 
 
 class SQLiteRepository(Generic[T]):
@@ -62,7 +34,9 @@ class SQLiteRepository(Generic[T]):
         row = self.connection.execute(
             f"{self.select} WHERE {self.key} = ?", (entity_id,)
         ).fetchone()
-        return self.model(**dict(row)) if row is not None else None
+        if row is None:
+            return None
+        return self.model(**dict(row))
 
     def get_all(self) -> list[T]:
         rows = self.connection.execute(f"{self.select} ORDER BY {self.key}")
@@ -95,7 +69,9 @@ class SQLiteRepository(Generic[T]):
 
 class SQLiteProductRepository(SQLiteRepository[Product]):
     def __init__(self, connection: sqlite3.Connection):
-        super().__init__(connection, Product, "items", "item_id", ("item_name", "category_id"))
+        super().__init__(
+            connection, Product, "items", "item_id", ("item_name", "category_id")
+        )
 
     def find_by_category(self, category_id: int) -> list[Product]:
         rows = self.connection.execute(
@@ -114,6 +90,7 @@ def initialize_catalog(path: Path) -> None:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.executescript(
             """
+            BEGIN;
             CREATE TABLE IF NOT EXISTS item_categories (
                 category_id INTEGER PRIMARY KEY,
                 category_name TEXT NOT NULL UNIQUE
@@ -123,6 +100,7 @@ def initialize_catalog(path: Path) -> None:
                 item_name TEXT NOT NULL,
                 category_id INTEGER NOT NULL REFERENCES item_categories(category_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_items_category_id ON items (category_id);
             """
         )
 
@@ -145,16 +123,16 @@ class AsyncProductRepository:
     def __init__(self, path: Path):
         self.path = path
 
-    async def get_by_id(self, item_id: int) -> Product | None:
-        def find() -> Product | None:
-            with catalog_unit_of_work(self.path) as work:
-                return work.products.get_by_id(item_id)
+    def _execute(self, operation: Callable[[ProductRepository], Result]) -> Result:
+        with catalog_unit_of_work(self.path) as work:
+            return operation(work.products)
 
-        return await asyncio.to_thread(find)
+    async def get_by_id(self, item_id: int) -> Product | None:
+        return await asyncio.to_thread(
+            self._execute, lambda repository: repository.get_by_id(item_id)
+        )
 
     async def add(self, product: Product) -> Product:
-        def insert() -> Product:
-            with catalog_unit_of_work(self.path) as work:
-                return work.products.add(product)
-
-        return await asyncio.to_thread(insert)
+        return await asyncio.to_thread(
+            self._execute, lambda repository: repository.add(product)
+        )
